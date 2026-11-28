@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-// Stream represents a multiplexed TCP or UDP stream over a Wisp Client.
-// It implements net.Conn.
+// Stream is a multiplexed TCP or UDP stream implementing net.Conn.
 type Stream struct {
 	client     *Client
 	id         uint32
@@ -22,17 +21,15 @@ type Stream struct {
 
 	mu                sync.Mutex
 	readQueue         [][]byte
-	readBufferedBytes int
 	bufRemaining      uint32
 	localClosed       bool
 	remoteClosed      bool
 	remoteCloseReason CloseReason
 	clientCloseErr    error
 
-	readDeadline      time.Time
-	readDeadlineWake  chan struct{}
-	writeDeadline     time.Time
-	writeDeadlineWake chan struct{}
+	readDeadline  time.Time
+	writeDeadline time.Time
+	deadlineWake  chan struct{}
 
 	readNotify chan struct{}
 	bufNotify  chan struct{}
@@ -41,36 +38,22 @@ type Stream struct {
 }
 
 func newStream(client *Client, id uint32, streamType StreamType, host string, port uint16, initialBuf uint32) *Stream {
-	return &Stream{
-		client:            client,
-		id:                id,
-		streamType:        streamType,
-		localAddr:         Addr{network: streamType.String(), address: client.serverURL},
-		remoteAddr:        Addr{network: streamType.String(), address: net.JoinHostPort(host, strconv.Itoa(int(port)))},
-		bufRemaining:      initialBuf,
-		readDeadlineWake:  make(chan struct{}),
-		writeDeadlineWake: make(chan struct{}),
-		readNotify:        make(chan struct{}, 1),
-		bufNotify:         make(chan struct{}, 1),
-		closedCh:          make(chan struct{}),
+	netName := "tcp"
+	if streamType == StreamTypeUDP {
+		netName = "udp"
 	}
-}
-
-// ID returns the Wisp stream ID.
-func (s *Stream) ID() uint32 {
-	return s.id
-}
-
-// Type returns whether the stream is TCP or UDP.
-func (s *Stream) Type() StreamType {
-	return s.streamType
-}
-
-// CloseReason returns the close reason received from the server, or 0 if none was received.
-func (s *Stream) CloseReason() CloseReason {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.remoteCloseReason
+	return &Stream{
+		client:       client,
+		id:           id,
+		streamType:   streamType,
+		localAddr:    Addr{network: netName, address: client.serverURL},
+		remoteAddr:   Addr{network: netName, address: net.JoinHostPort(host, strconv.Itoa(int(port)))},
+		bufRemaining: initialBuf,
+		deadlineWake: make(chan struct{}),
+		readNotify:   make(chan struct{}, 1),
+		bufNotify:    make(chan struct{}, 1),
+		closedCh:     make(chan struct{}),
+	}
 }
 
 func (s *Stream) LocalAddr() net.Addr  { return s.localAddr }
@@ -79,11 +62,9 @@ func (s *Stream) RemoteAddr() net.Addr { return s.remoteAddr }
 func (s *Stream) SetDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.readDeadline = t
-	close(s.readDeadlineWake)
-	s.readDeadlineWake = make(chan struct{})
 	s.writeDeadline = t
-	close(s.writeDeadlineWake)
-	s.writeDeadlineWake = make(chan struct{})
+	close(s.deadlineWake)
+	s.deadlineWake = make(chan struct{})
 	s.mu.Unlock()
 	return nil
 }
@@ -91,8 +72,8 @@ func (s *Stream) SetDeadline(t time.Time) error {
 func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.readDeadline = t
-	close(s.readDeadlineWake)
-	s.readDeadlineWake = make(chan struct{})
+	close(s.deadlineWake)
+	s.deadlineWake = make(chan struct{})
 	s.mu.Unlock()
 	return nil
 }
@@ -100,15 +81,12 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 func (s *Stream) SetWriteDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.writeDeadline = t
-	close(s.writeDeadlineWake)
-	s.writeDeadlineWake = make(chan struct{})
+	close(s.deadlineWake)
+	s.deadlineWake = make(chan struct{})
 	s.mu.Unlock()
 	return nil
 }
 
-// Read reads data from the stream.
-// For TCP streams, Read provides byte-stream semantics.
-// For UDP streams, each Read returns at most one datagram.
 func (s *Stream) Read(p []byte) (int, error) {
 	for {
 		s.mu.Lock()
@@ -117,20 +95,9 @@ func (s *Stream) Read(p []byte) (int, error) {
 			return 0, net.ErrClosed
 		}
 		if len(s.readQueue) > 0 {
-			if s.streamType == StreamTypeUDP {
-				pkt := s.readQueue[0]
-				s.readQueue[0] = nil
-				s.readQueue = s.readQueue[1:]
-				s.readBufferedBytes -= len(pkt)
-				if len(s.readQueue) == 0 {
-					s.readQueue = nil
-				}
-				s.mu.Unlock()
-				return copy(p, pkt), nil
-			}
 			pkt := s.readQueue[0]
 			n := copy(p, pkt)
-			if n < len(pkt) {
+			if s.streamType == StreamTypeTCP && n < len(pkt) {
 				s.readQueue[0] = pkt[n:]
 			} else {
 				s.readQueue[0] = nil
@@ -139,7 +106,6 @@ func (s *Stream) Read(p []byte) (int, error) {
 					s.readQueue = nil
 				}
 			}
-			s.readBufferedBytes -= n
 			s.mu.Unlock()
 			return n, nil
 		}
@@ -156,38 +122,15 @@ func (s *Stream) Read(p []byte) (int, error) {
 			s.mu.Unlock()
 			return 0, err
 		}
-
-		deadline := s.readDeadline
-		deadlineWake := s.readDeadlineWake
+		deadline, wake := s.readDeadline, s.deadlineWake
 		s.mu.Unlock()
 
-		var timer *time.Timer
-		var timerCh <-chan time.Time
-		if !deadline.IsZero() {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return 0, os.ErrDeadlineExceeded
-			}
-			timer = time.NewTimer(d)
-			timerCh = timer.C
-		}
-
-		select {
-		case <-s.readNotify:
-		case <-deadlineWake:
-		case <-s.closedCh:
-		case <-timerCh:
-			return 0, os.ErrDeadlineExceeded
-		}
-		if timer != nil {
-			timer.Stop()
+		if err := s.wait(s.readNotify, wake, deadline); err != nil {
+			return 0, err
 		}
 	}
 }
 
-// Write sends data over the stream.
-// For TCP streams, writes respect Wisp CONTINUE flow control and chunk payloads to MaxPacketSize.
-// For UDP streams, each Write sends a single DATA packet without flow control.
 func (s *Stream) Write(p []byte) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -196,32 +139,23 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if err := s.checkWritable(); err != nil {
 			return 0, err
 		}
-		pkt := encodeDataPacket(s.id, p)
-		if err := s.client.writePacket(pkt); err != nil {
+		if err := s.client.writePacket(encodeDataPacket(s.id, p)); err != nil {
 			return 0, err
 		}
 		return len(p), nil
 	}
 
 	if len(p) == 0 {
-		if err := s.checkWritable(); err != nil {
-			return 0, err
-		}
-		return 0, nil
+		return 0, s.checkWritable()
 	}
 
 	written := 0
-	maxChunk := s.client.maxPacketSize
 	for written < len(p) {
 		if err := s.acquireSendToken(); err != nil {
 			return written, err
 		}
-		end := written + maxChunk
-		if end > len(p) {
-			end = len(p)
-		}
-		pkt := encodeDataPacket(s.id, p[written:end])
-		if err := s.client.writePacket(pkt); err != nil {
+		end := min(written+s.client.maxPacketSize, len(p))
+		if err := s.client.writePacket(encodeDataPacket(s.id, p[written:end])); err != nil {
 			return written, err
 		}
 		written = end
@@ -248,8 +182,7 @@ func (s *Stream) acquireSendToken() error {
 			s.mu.Unlock()
 			return err
 		}
-		deadline := s.writeDeadline
-		deadlineWake := s.writeDeadlineWake
+		deadline, wake := s.writeDeadline, s.deadlineWake
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			s.mu.Unlock()
 			return os.ErrDeadlineExceeded
@@ -261,28 +194,32 @@ func (s *Stream) acquireSendToken() error {
 		}
 		s.mu.Unlock()
 
-		var timer *time.Timer
-		var timerCh <-chan time.Time
-		if !deadline.IsZero() {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return os.ErrDeadlineExceeded
-			}
-			timer = time.NewTimer(d)
-			timerCh = timer.C
-		}
-
-		select {
-		case <-s.bufNotify:
-		case <-deadlineWake:
-		case <-s.closedCh:
-		case <-timerCh:
-			return os.ErrDeadlineExceeded
-		}
-		if timer != nil {
-			timer.Stop()
+		if err := s.wait(s.bufNotify, wake, deadline); err != nil {
+			return err
 		}
 	}
+}
+
+func (s *Stream) wait(notify <-chan struct{}, wake <-chan struct{}, deadline time.Time) error {
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if !deadline.IsZero() {
+		d := time.Until(deadline)
+		if d <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		timer = time.NewTimer(d)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
+	select {
+	case <-notify:
+	case <-wake:
+	case <-s.closedCh:
+	case <-timerCh:
+		return os.ErrDeadlineExceeded
+	}
+	return nil
 }
 
 func (s *Stream) writeErrLocked() error {
@@ -292,19 +229,10 @@ func (s *Stream) writeErrLocked() error {
 	if s.remoteClosed {
 		return &CloseError{Reason: s.remoteCloseReason}
 	}
-	if s.clientCloseErr != nil {
-		return s.clientCloseErr
-	}
-	return nil
+	return s.clientCloseErr
 }
 
-// Close closes the stream with CloseReasonVoluntary.
 func (s *Stream) Close() error {
-	return s.CloseWithReason(CloseReasonVoluntary)
-}
-
-// CloseWithReason closes the stream and notifies the server with the given reason.
-func (s *Stream) CloseWithReason(reason CloseReason) error {
 	s.mu.Lock()
 	if s.localClosed {
 		s.mu.Unlock()
@@ -313,13 +241,12 @@ func (s *Stream) CloseWithReason(reason CloseReason) error {
 	s.localClosed = true
 	shouldSend := !s.remoteClosed && s.clientCloseErr == nil
 	s.readQueue = nil
-	s.readBufferedBytes = 0
-	s.signalClosedLocked()
+	s.closeOnce.Do(func() { close(s.closedCh) })
 	s.mu.Unlock()
 
 	s.client.removeStream(s.id, s)
 	if shouldSend {
-		_ = s.client.writePacket(encodeClosePacket(s.id, reason))
+		_ = s.client.writePacket(encodeClosePacket(s.id, CloseReasonVoluntary))
 	}
 	return nil
 }
@@ -330,27 +257,8 @@ func (s *Stream) enqueueData(data []byte) {
 		s.mu.Unlock()
 		return
 	}
-	if s.streamType == StreamTypeUDP {
-		if maxPkts := s.client.maxUDPReadPackets; maxPkts > 0 && len(s.readQueue) >= maxPkts {
-			s.mu.Unlock()
-			return
-		}
-	} else {
-		if maxBuf := s.client.maxStreamReadBuffer; maxBuf > 0 && s.readBufferedBytes+len(data) > maxBuf {
-			s.clientCloseErr = &CloseError{Reason: CloseReasonClientError}
-			s.signalClosedLocked()
-			s.mu.Unlock()
-			s.client.removeStream(s.id, s)
-			go func() {
-				_ = s.client.writePacket(encodeClosePacket(s.id, CloseReasonClientError))
-			}()
-			return
-		}
-	}
 	s.readQueue = append(s.readQueue, data)
-	s.readBufferedBytes += len(data)
 	s.mu.Unlock()
-
 	select {
 	case s.readNotify <- struct{}{}:
 	default:
@@ -362,13 +270,8 @@ func (s *Stream) handleContinue(bufRemaining uint32) {
 		return
 	}
 	s.mu.Lock()
-	if s.localClosed || s.remoteClosed || s.clientCloseErr != nil {
-		s.mu.Unlock()
-		return
-	}
 	s.bufRemaining = bufRemaining
 	s.mu.Unlock()
-
 	select {
 	case s.bufNotify <- struct{}{}:
 	default:
@@ -377,13 +280,9 @@ func (s *Stream) handleContinue(bufRemaining uint32) {
 
 func (s *Stream) handleRemoteClose(reason CloseReason) {
 	s.mu.Lock()
-	if s.remoteClosed {
-		s.mu.Unlock()
-		return
-	}
 	s.remoteClosed = true
 	s.remoteCloseReason = reason
-	s.signalClosedLocked()
+	s.closeOnce.Do(func() { close(s.closedCh) })
 	s.mu.Unlock()
 }
 
@@ -392,12 +291,6 @@ func (s *Stream) abort(err error) {
 	if s.clientCloseErr == nil {
 		s.clientCloseErr = err
 	}
-	s.signalClosedLocked()
+	s.closeOnce.Do(func() { close(s.closedCh) })
 	s.mu.Unlock()
-}
-
-func (s *Stream) signalClosedLocked() {
-	s.closeOnce.Do(func() {
-		close(s.closedCh)
-	})
 }

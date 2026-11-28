@@ -4,7 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log/slog"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -31,54 +31,39 @@ func (h headerFlags) Set(val string) error {
 
 func main() {
 	listenAddr := flag.String("l", "127.0.0.1:1080", "listen address (host:port)")
-	wispURL := flag.String("w", "", "Wisp v1 server WebSocket URL")
-	verbose := flag.Bool("v", false, "enable debug logging")
 	headers := make(headerFlags)
-	flag.Var(headers, "H", "custom HTTP header for WebSocket upgrade, repeatable (e.g. 'Origin: https://example.com')")
+	flag.Var(headers, "H", "HTTP header for WebSocket upgrade, repeatable")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [flags] [wisp-url]\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s [-l host:port] [-H 'Name: Value'] <wisp-url>\n\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
-	listen := *listenAddr
-	serverURL := *wispURL
-	if serverURL == "" && flag.NArg() == 1 {
-		serverURL = flag.Arg(0)
-	}
-	if serverURL == "" {
+	if flag.NArg() != 1 {
 		flag.Usage()
 		os.Exit(2)
 	}
-
-	level := slog.LevelInfo
-	if *verbose {
-		level = slog.LevelDebug
-	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	serverURL := flag.Arg(0)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var dialOpts *wisp.DialOptions
+	var opts *wisp.DialOptions
 	if len(headers) > 0 {
-		dialOpts = &wisp.DialOptions{HTTPHeader: http.Header(headers)}
+		opts = &wisp.DialOptions{HTTPHeader: http.Header(headers)}
 	}
-	dialer := proxy.NewReconnectDialer(serverURL, dialOpts, logger)
-	defer dialer.Close()
 
-	client, err := dialer.Connect(ctx)
-	if err != nil {
-		logger.Error("failed to connect to wisp server", "url", serverURL, "err", err)
-		os.Exit(1)
+	srv := proxy.NewServer(serverURL, opts)
+	defer srv.Close()
+
+	if _, err := srv.Connect(ctx); err != nil {
+		log.Fatalf("connect %s: %v", serverURL, err)
 	}
-	logger.Info("connected to wisp server", "url", serverURL, "initial_buffer", client.InitialBufferSize())
 
-	ln, err := net.Listen("tcp", listen)
+	ln, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
-		logger.Error("failed to listen", "addr", listen, "err", err)
-		os.Exit(1)
+		log.Fatalf("listen %s: %v", *listenAddr, err)
 	}
 	defer ln.Close()
 
@@ -87,10 +72,8 @@ func main() {
 		_ = ln.Close()
 	}()
 
-	logger.Info("listening for HTTP/SOCKS4/SOCKS5 connections", "addr", ln.Addr().String())
-	srv := proxy.NewServer(dialer, logger)
+	log.Printf("listening on %s -> %s", ln.Addr(), serverURL)
 	if err := srv.Serve(ctx, ln); err != nil {
-		logger.Error("proxy server error", "err", err)
-		os.Exit(1)
+		log.Fatalf("serve: %v", err)
 	}
 }
