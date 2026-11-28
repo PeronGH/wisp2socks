@@ -6,17 +6,35 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/PeronGH/wisp2socks/internal/proxy"
+	"github.com/PeronGH/wisp2socks/wisp"
 )
+
+type headerFlags http.Header
+
+func (h headerFlags) String() string { return "" }
+
+func (h headerFlags) Set(val string) error {
+	k, v, ok := strings.Cut(val, ":")
+	if !ok || strings.TrimSpace(k) == "" {
+		return fmt.Errorf("invalid header %q, expected 'Name: Value'", val)
+	}
+	http.Header(h).Add(strings.TrimSpace(k), strings.TrimSpace(v))
+	return nil
+}
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:1080", "listen address (host:port) for HTTP/SOCKS proxy")
 	wispURL := flag.String("wisp", "", "Wisp v1 server WebSocket URL (e.g. wss://example.com/wisp/)")
 	verbose := flag.Bool("v", false, "enable debug logging")
+	headers := make(headerFlags)
+	flag.Var(headers, "H", "custom HTTP header for WebSocket upgrade, repeatable (e.g. 'Origin: https://example.com')")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [flags] [wisp-url]\n", os.Args[0])
@@ -50,7 +68,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	dialer := proxy.NewReconnectDialer(serverURL, nil, logger)
+	var dialOpts *wisp.DialOptions
+	if len(headers) > 0 {
+		dialOpts = &wisp.DialOptions{HTTPHeader: http.Header(headers)}
+	}
+	dialer := proxy.NewReconnectDialer(serverURL, dialOpts, logger)
 	defer dialer.Close()
 
 	client, err := dialer.Connect(ctx)
