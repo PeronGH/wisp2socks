@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -30,12 +31,12 @@ func (h headerFlags) Set(val string) error {
 }
 
 func main() {
-	listenAddr := flag.String("l", "127.0.0.1:1080", "listen address (host:port)")
+	listenAddr := flag.String("l", "127.0.0.1:1080", "listen address (host:port or port)")
 	headers := make(headerFlags)
 	flag.Var(headers, "H", "HTTP header for WebSocket upgrade, repeatable")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [-l host:port] [-H 'Name: Value'] <wisp-url>\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s [-l host:port|port] [-H 'Name: Value'] <wisp-url>\n\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -45,6 +46,11 @@ func main() {
 		os.Exit(2)
 	}
 	serverURL := flag.Arg(0)
+
+	listen := *listenAddr
+	if _, err := strconv.ParseUint(listen, 10, 16); err == nil {
+		listen = "127.0.0.1:" + listen
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -61,9 +67,9 @@ func main() {
 		log.Fatalf("connect %s: %v", serverURL, err)
 	}
 
-	ln, err := net.Listen("tcp", *listenAddr)
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
-		log.Fatalf("listen %s: %v", *listenAddr, err)
+		log.Fatalf("listen %s: %v", listen, err)
 	}
 	defer ln.Close()
 
