@@ -9,18 +9,18 @@ import (
 	"time"
 )
 
-// Stream is a multiplexed TCP or UDP stream implementing net.Conn.
-type Stream struct {
+type stream struct {
 	client     *Client
 	id         uint32
-	streamType StreamType
-	localAddr  Addr
-	remoteAddr Addr
+	streamType streamType
+	localAddr  addr
+	remoteAddr addr
 
 	writeMu sync.Mutex
 
 	mu                sync.Mutex
 	readQueue         [][]byte
+	readHead          int
 	bufRemaining      uint32
 	localClosed       bool
 	remoteClosed      bool
@@ -37,17 +37,17 @@ type Stream struct {
 	closeOnce  sync.Once
 }
 
-func newStream(client *Client, id uint32, streamType StreamType, host string, port uint16, initialBuf uint32) *Stream {
+func newStream(client *Client, id uint32, st streamType, host string, port uint16, initialBuf uint32) *stream {
 	netName := "tcp"
-	if streamType == StreamTypeUDP {
+	if st == streamUDP {
 		netName = "udp"
 	}
-	return &Stream{
+	return &stream{
 		client:       client,
 		id:           id,
-		streamType:   streamType,
-		localAddr:    Addr{network: netName, address: client.serverURL},
-		remoteAddr:   Addr{network: netName, address: net.JoinHostPort(host, strconv.Itoa(int(port)))},
+		streamType:   st,
+		localAddr:    addr{network: netName, address: client.serverURL},
+		remoteAddr:   addr{network: netName, address: net.JoinHostPort(host, strconv.Itoa(int(port)))},
 		bufRemaining: initialBuf,
 		deadlineWake: make(chan struct{}),
 		readNotify:   make(chan struct{}, 1),
@@ -56,10 +56,10 @@ func newStream(client *Client, id uint32, streamType StreamType, host string, po
 	}
 }
 
-func (s *Stream) LocalAddr() net.Addr  { return s.localAddr }
-func (s *Stream) RemoteAddr() net.Addr { return s.remoteAddr }
+func (s *stream) LocalAddr() net.Addr  { return s.localAddr }
+func (s *stream) RemoteAddr() net.Addr { return s.remoteAddr }
 
-func (s *Stream) SetDeadline(t time.Time) error {
+func (s *stream) SetDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.readDeadline = t
 	s.writeDeadline = t
@@ -69,7 +69,7 @@ func (s *Stream) SetDeadline(t time.Time) error {
 	return nil
 }
 
-func (s *Stream) SetReadDeadline(t time.Time) error {
+func (s *stream) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.readDeadline = t
 	close(s.deadlineWake)
@@ -78,7 +78,7 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (s *Stream) SetWriteDeadline(t time.Time) error {
+func (s *stream) SetWriteDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.writeDeadline = t
 	close(s.deadlineWake)
@@ -87,23 +87,33 @@ func (s *Stream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-func (s *Stream) Read(p []byte) (int, error) {
+func (s *stream) Read(p []byte) (int, error) {
 	for {
 		s.mu.Lock()
 		if s.localClosed {
 			s.mu.Unlock()
 			return 0, net.ErrClosed
 		}
-		if len(s.readQueue) > 0 {
-			pkt := s.readQueue[0]
+		if !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline) {
+			s.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+		if s.readHead < len(s.readQueue) {
+			pkt := s.readQueue[s.readHead]
 			n := copy(p, pkt)
-			if s.streamType == StreamTypeTCP && n < len(pkt) {
-				s.readQueue[0] = pkt[n:]
+			if s.streamType == streamTCP && n < len(pkt) {
+				s.readQueue[s.readHead] = pkt[n:]
 			} else {
-				s.readQueue[0] = nil
-				s.readQueue = s.readQueue[1:]
-				if len(s.readQueue) == 0 {
-					s.readQueue = nil
+				s.readQueue[s.readHead] = nil
+				s.readHead++
+				if s.readHead == len(s.readQueue) {
+					s.readQueue = s.readQueue[:0]
+					s.readHead = 0
+				} else if s.readHead >= 64 && s.readHead*2 >= len(s.readQueue) {
+					rem := copy(s.readQueue, s.readQueue[s.readHead:])
+					clear(s.readQueue[rem:])
+					s.readQueue = s.readQueue[:rem]
+					s.readHead = 0
 				}
 			}
 			s.mu.Unlock()
@@ -131,15 +141,15 @@ func (s *Stream) Read(p []byte) (int, error) {
 	}
 }
 
-func (s *Stream) Write(p []byte) (int, error) {
+func (s *stream) Write(p []byte) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	if s.streamType == StreamTypeUDP {
+	if s.streamType == streamUDP {
 		if err := s.checkWritable(); err != nil {
 			return 0, err
 		}
-		if err := s.client.writePacket(encodeDataPacket(s.id, p)); err != nil {
+		if err := s.client.writeData(s.id, p); err != nil {
 			return 0, err
 		}
 		return len(p), nil
@@ -155,7 +165,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 			return written, err
 		}
 		end := min(written+s.client.maxPacketSize, len(p))
-		if err := s.client.writePacket(encodeDataPacket(s.id, p[written:end])); err != nil {
+		if err := s.client.writeData(s.id, p[written:end]); err != nil {
 			return written, err
 		}
 		written = end
@@ -163,7 +173,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-func (s *Stream) checkWritable() error {
+func (s *stream) checkWritable() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.writeErrLocked(); err != nil {
@@ -175,7 +185,7 @@ func (s *Stream) checkWritable() error {
 	return nil
 }
 
-func (s *Stream) acquireSendToken() error {
+func (s *stream) acquireSendToken() error {
 	for {
 		s.mu.Lock()
 		if err := s.writeErrLocked(); err != nil {
@@ -200,7 +210,7 @@ func (s *Stream) acquireSendToken() error {
 	}
 }
 
-func (s *Stream) wait(notify <-chan struct{}, wake <-chan struct{}, deadline time.Time) error {
+func (s *stream) wait(notify <-chan struct{}, wake <-chan struct{}, deadline time.Time) error {
 	var timer *time.Timer
 	var timerCh <-chan time.Time
 	if !deadline.IsZero() {
@@ -222,7 +232,7 @@ func (s *Stream) wait(notify <-chan struct{}, wake <-chan struct{}, deadline tim
 	return nil
 }
 
-func (s *Stream) writeErrLocked() error {
+func (s *stream) writeErrLocked() error {
 	if s.localClosed {
 		return net.ErrClosed
 	}
@@ -232,7 +242,7 @@ func (s *Stream) writeErrLocked() error {
 	return s.clientCloseErr
 }
 
-func (s *Stream) Close() error {
+func (s *stream) Close() error {
 	s.mu.Lock()
 	if s.localClosed {
 		s.mu.Unlock()
@@ -240,18 +250,26 @@ func (s *Stream) Close() error {
 	}
 	s.localClosed = true
 	shouldSend := !s.remoteClosed && s.clientCloseErr == nil
+	clear(s.readQueue[s.readHead:])
 	s.readQueue = nil
+	s.readHead = 0
 	s.closeOnce.Do(func() { close(s.closedCh) })
 	s.mu.Unlock()
 
 	s.client.removeStream(s.id, s)
 	if shouldSend {
-		_ = s.client.writePacket(encodeClosePacket(s.id, CloseReasonVoluntary))
+		// Serialize CLOSE after any in-flight Write packet on this stream.
+		s.writeMu.Lock()
+		_ = s.client.writeClose(s.id, CloseReasonVoluntary)
+		s.writeMu.Unlock()
 	}
 	return nil
 }
 
-func (s *Stream) enqueueData(data []byte) {
+func (s *stream) enqueueData(data []byte) {
+	if s.streamType == streamTCP && len(data) == 0 {
+		return
+	}
 	s.mu.Lock()
 	if s.localClosed || s.remoteClosed || s.clientCloseErr != nil {
 		s.mu.Unlock()
@@ -265,8 +283,8 @@ func (s *Stream) enqueueData(data []byte) {
 	}
 }
 
-func (s *Stream) handleContinue(bufRemaining uint32) {
-	if s.streamType == StreamTypeUDP {
+func (s *stream) handleContinue(bufRemaining uint32) {
+	if s.streamType == streamUDP {
 		return
 	}
 	s.mu.Lock()
@@ -278,7 +296,7 @@ func (s *Stream) handleContinue(bufRemaining uint32) {
 	}
 }
 
-func (s *Stream) handleRemoteClose(reason CloseReason) {
+func (s *stream) handleRemoteClose(reason CloseReason) {
 	s.mu.Lock()
 	s.remoteClosed = true
 	s.remoteCloseReason = reason
@@ -286,7 +304,7 @@ func (s *Stream) handleRemoteClose(reason CloseReason) {
 	s.mu.Unlock()
 }
 
-func (s *Stream) abort(err error) {
+func (s *stream) abort(err error) {
 	s.mu.Lock()
 	if s.clientCloseErr == nil {
 		s.clientCloseErr = err

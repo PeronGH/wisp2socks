@@ -41,7 +41,7 @@ func startTestWispServer(t *testing.T) string {
 		}
 
 		initPkt := make([]byte, 9)
-		initPkt[0] = byte(wisp.PacketTypeContinue)
+		initPkt[0] = 0x03 // CONTINUE
 		binary.LittleEndian.PutUint32(initPkt[5:9], 64)
 		send(initPkt)
 
@@ -60,15 +60,15 @@ func startTestWispServer(t *testing.T) string {
 			if err != nil || len(raw) < 5 {
 				return
 			}
-			typ, id, payload := wisp.PacketType(raw[0]), binary.LittleEndian.Uint32(raw[1:5]), raw[5:]
+			typ, id, payload := raw[0], binary.LittleEndian.Uint32(raw[1:5]), raw[5:]
 			switch typ {
-			case wisp.PacketTypeConnect:
+			case 0x01: // CONNECT
 				port := binary.LittleEndian.Uint16(payload[1:3])
 				host := string(payload[3:])
 				c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))), 3*time.Second)
 				if err != nil {
 					cls := make([]byte, 6)
-					cls[0] = byte(wisp.PacketTypeClose)
+					cls[0] = 0x04 // CLOSE
 					binary.LittleEndian.PutUint32(cls[1:5], id)
 					cls[5] = byte(wisp.CloseReasonRefused)
 					send(cls)
@@ -83,7 +83,7 @@ func startTestWispServer(t *testing.T) string {
 						n, rerr := conn.Read(buf)
 						if n > 0 {
 							pkt := make([]byte, 5+n)
-							pkt[0] = byte(wisp.PacketTypeData)
+							pkt[0] = 0x02 // DATA
 							binary.LittleEndian.PutUint32(pkt[1:5], sid)
 							copy(pkt[5:], buf[:n])
 							send(pkt)
@@ -94,7 +94,7 @@ func startTestWispServer(t *testing.T) string {
 							mu.Unlock()
 							_ = conn.Close()
 							cls := make([]byte, 6)
-							cls[0] = byte(wisp.PacketTypeClose)
+							cls[0] = 0x04 // CLOSE
 							binary.LittleEndian.PutUint32(cls[1:5], sid)
 							cls[5] = byte(wisp.CloseReasonVoluntary)
 							send(cls)
@@ -102,14 +102,14 @@ func startTestWispServer(t *testing.T) string {
 						}
 					}
 				}(id, c)
-			case wisp.PacketTypeData:
+			case 0x02: // DATA
 				mu.Lock()
 				c := streams[id]
 				mu.Unlock()
 				if c != nil {
 					_, _ = c.Write(payload)
 				}
-			case wisp.PacketTypeClose:
+			case 0x04: // CLOSE
 				mu.Lock()
 				c := streams[id]
 				delete(streams, id)

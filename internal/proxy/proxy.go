@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,22 +85,6 @@ func (s *Server) dial(ctx context.Context, network, address string) (net.Conn, e
 	return conn, err
 }
 
-func (s *Server) dialTCP(ctx context.Context, host string, port uint16) (*wisp.Stream, error) {
-	c, err := s.Connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	st, err := c.DialStream(ctx, wisp.StreamTypeTCP, host, port)
-	if err != nil && clientDone(c) && ctx.Err() == nil {
-		c, err = s.Connect(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return c.DialStream(ctx, wisp.StreamTypeTCP, host, port)
-	}
-	return st, err
-}
-
 func clientDone(c *wisp.Client) bool {
 	select {
 	case <-c.Done():
@@ -147,7 +131,7 @@ func (s *Server) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.Read
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return
 	}
-	if !containsByte(methods, 0x00) {
+	if !slices.Contains(methods, 0x00) {
 		_, _ = conn.Write([]byte{0x05, 0xFF})
 		return
 	}
@@ -197,19 +181,19 @@ func (s *Server) handleSOCKS5(ctx context.Context, conn net.Conn, br *bufio.Read
 	if _, err := io.ReadFull(br, portBuf[:]); err != nil {
 		return
 	}
-	port := binary.BigEndian.Uint16(portBuf[:])
+	addr := net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(portBuf[:]))))
 
-	stream, err := s.dialTCP(ctx, host, port)
+	remote, err := s.dial(ctx, "tcp", addr)
 	if err != nil {
 		_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	defer stream.Close()
+	defer remote.Close()
 
 	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
-	relay(conn, br, stream)
+	relay(conn, br, remote)
 }
 
 func (s *Server) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader) {
@@ -229,27 +213,22 @@ func (s *Server) handleHTTP(ctx context.Context, conn net.Conn, br *bufio.Reader
 }
 
 func (s *Server) handleHTTPConnect(ctx context.Context, conn net.Conn, br *bufio.Reader, req *http.Request) {
-	host, portStr, err := net.SplitHostPort(req.Host)
-	if err != nil {
-		host, portStr = req.Host, "443"
-	}
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
-		_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-		return
+	target := req.Host
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		target = net.JoinHostPort(target, "443")
 	}
 
-	stream, err := s.dialTCP(ctx, host, uint16(port))
+	remote, err := s.dial(ctx, "tcp", target)
 	if err != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
-	defer stream.Close()
+	defer remote.Close()
 
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	relay(conn, br, stream)
+	relay(conn, br, remote)
 }
 
 func (s *Server) handleHTTPRequest(ctx context.Context, conn net.Conn, req *http.Request) bool {
@@ -269,7 +248,7 @@ func (s *Server) handleHTTPRequest(ctx context.Context, conn net.Conn, req *http
 
 	resp, err := s.transport.RoundTrip(outReq)
 	if err != nil {
-		_, _ = fmt.Fprintf(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return false
 	}
 	defer resp.Body.Close()
@@ -295,13 +274,4 @@ func relay(clientConn net.Conn, clientReader io.Reader, remote net.Conn) {
 	_ = remote.Close()
 	_ = clientConn.Close()
 	<-done
-}
-
-func containsByte(b []byte, target byte) bool {
-	for _, v := range b {
-		if v == target {
-			return true
-		}
-	}
-	return false
 }

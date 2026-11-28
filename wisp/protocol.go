@@ -7,26 +7,27 @@ import (
 )
 
 const (
-	headerSize           = 5
-	defaultMaxPacketSize = 32 * 1024
+	headerSize    = 5
+	maxPacketSize = 32 * 1024
 )
 
-type PacketType uint8
+type packetType uint8
 
 const (
-	PacketTypeConnect  PacketType = 0x01
-	PacketTypeData     PacketType = 0x02
-	PacketTypeContinue PacketType = 0x03
-	PacketTypeClose    PacketType = 0x04
+	packetConnect  packetType = 0x01
+	packetData     packetType = 0x02
+	packetContinue packetType = 0x03
+	packetClose    packetType = 0x04
 )
 
-type StreamType uint8
+type streamType uint8
 
 const (
-	StreamTypeTCP StreamType = 0x01
-	StreamTypeUDP StreamType = 0x02
+	streamTCP streamType = 0x01
+	streamUDP streamType = 0x02
 )
 
+// CloseReason identifies why a Wisp v1 stream or connection was closed.
 type CloseReason uint8
 
 const (
@@ -43,6 +44,7 @@ const (
 	CloseReasonClientError     CloseReason = 0x81
 )
 
+// CloseError is returned when a Wisp stream or connection is closed with a non-voluntary reason.
 type CloseError struct {
 	Reason CloseReason
 }
@@ -51,45 +53,19 @@ func (e *CloseError) Error() string {
 	return fmt.Sprintf("wisp: stream closed (0x%02x)", uint8(e.Reason))
 }
 
-type Addr struct {
+type addr struct {
 	network string
 	address string
 }
 
-func (a Addr) Network() string { return a.network }
-func (a Addr) String() string  { return a.address }
+func (a addr) Network() string { return a.network }
+func (a addr) String() string  { return a.address }
 
 var errShortPacket = errors.New("wisp: packet shorter than 5-byte header")
 
-func encodeConnectPacket(streamID uint32, streamType StreamType, port uint16, host string) []byte {
-	pkt := make([]byte, headerSize+3+len(host))
-	pkt[0] = byte(PacketTypeConnect)
-	binary.LittleEndian.PutUint32(pkt[1:5], streamID)
-	pkt[5] = byte(streamType)
-	binary.LittleEndian.PutUint16(pkt[6:8], port)
-	copy(pkt[8:], host)
-	return pkt
-}
-
-func encodeDataPacket(streamID uint32, payload []byte) []byte {
-	pkt := make([]byte, headerSize+len(payload))
-	pkt[0] = byte(PacketTypeData)
-	binary.LittleEndian.PutUint32(pkt[1:5], streamID)
-	copy(pkt[headerSize:], payload)
-	return pkt
-}
-
-func encodeClosePacket(streamID uint32, reason CloseReason) []byte {
-	pkt := make([]byte, headerSize+1)
-	pkt[0] = byte(PacketTypeClose)
-	binary.LittleEndian.PutUint32(pkt[1:5], streamID)
-	pkt[5] = byte(reason)
-	return pkt
-}
-
-func parsePacket(raw []byte) (PacketType, uint32, []byte, error) {
+func parsePacket(raw []byte) (packetType, uint32, []byte, error) {
 	if len(raw) < headerSize {
 		return 0, 0, nil, errShortPacket
 	}
-	return PacketType(raw[0]), binary.LittleEndian.Uint32(raw[1:5]), raw[headerSize:], nil
+	return packetType(raw[0]), binary.LittleEndian.Uint32(raw[1:5]), raw[headerSize:], nil
 }

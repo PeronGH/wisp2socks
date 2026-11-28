@@ -14,12 +14,13 @@ import (
 	"github.com/coder/websocket"
 )
 
+// DialOptions configures a Wisp v1 client WebSocket connection.
 type DialOptions struct {
-	HTTPClient    *http.Client
-	HTTPHeader    http.Header
-	MaxPacketSize int
+	HTTPClient *http.Client
+	HTTPHeader http.Header
 }
 
+// Client is a multiplexed Wisp v1 client over a single WebSocket connection.
 type Client struct {
 	ws                *websocket.Conn
 	serverURL         string
@@ -29,28 +30,23 @@ type Client struct {
 	wsCtx    context.Context
 	wsCancel context.CancelFunc
 
-	writeMu sync.Mutex
+	writeMu  sync.Mutex
+	writeBuf []byte
 
 	mu       sync.RWMutex
-	streams  map[uint32]*Stream
+	streams  map[uint32]*stream
 	closed   bool
 	closeErr error
 	done     chan struct{}
 }
 
-// Dial connects to a Wisp v1 server and waits for the initial CONTINUE handshake.
+// Dial connects to a Wisp v1 server and completes the initial CONTINUE handshake.
 func Dial(ctx context.Context, serverURL string, opts *DialOptions) (*Client, error) {
-	maxPacketSize := defaultMaxPacketSize
 	var wsOpts *websocket.DialOptions
-	if opts != nil {
-		if opts.MaxPacketSize > 0 {
-			maxPacketSize = opts.MaxPacketSize
-		}
-		if opts.HTTPClient != nil || opts.HTTPHeader != nil {
-			wsOpts = &websocket.DialOptions{
-				HTTPClient: opts.HTTPClient,
-				HTTPHeader: opts.HTTPHeader,
-			}
+	if opts != nil && (opts.HTTPClient != nil || opts.HTTPHeader != nil) {
+		wsOpts = &websocket.DialOptions{
+			HTTPClient: opts.HTTPClient,
+			HTTPHeader: opts.HTTPHeader,
 		}
 	}
 
@@ -75,11 +71,11 @@ func Dial(ctx context.Context, serverURL string, opts *DialOptions) (*Client, er
 		_ = ws.CloseNow()
 		return nil, err
 	}
-	if pktType == PacketTypeClose && streamID == 0 && len(payload) >= 1 {
+	if pktType == packetClose && streamID == 0 && len(payload) >= 1 {
 		_ = ws.CloseNow()
 		return nil, &CloseError{Reason: CloseReason(payload[0])}
 	}
-	if pktType != PacketTypeContinue || streamID != 0 || len(payload) != 4 {
+	if pktType != packetContinue || streamID != 0 || len(payload) != 4 {
 		_ = ws.CloseNow()
 		return nil, fmt.Errorf("wisp: expected v1 CONTINUE on stream 0, got type=0x%02x stream=%d len=%d", uint8(pktType), streamID, len(payload))
 	}
@@ -92,23 +88,29 @@ func Dial(ctx context.Context, serverURL string, opts *DialOptions) (*Client, er
 		maxPacketSize:     maxPacketSize,
 		wsCtx:             wsCtx,
 		wsCancel:          wsCancel,
-		streams:           make(map[uint32]*Stream),
+		streams:           make(map[uint32]*stream),
 		done:              make(chan struct{}),
 	}
 	go c.readLoop()
 	return c, nil
 }
 
+// Done returns a channel that is closed when the underlying WebSocket connection closes.
 func (c *Client) Done() <-chan struct{} { return c.done }
 
-// Dial opens a TCP or UDP stream; compatible with http.Transport.DialContext.
+// Dial opens a TCP or UDP stream through the Wisp server.
+// Its signature matches net.Dialer.DialContext and http.Transport.DialContext.
 func (c *Client) Dial(ctx context.Context, network, address string) (net.Conn, error) {
-	var st StreamType
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var st streamType
 	switch network {
 	case "tcp", "tcp4", "tcp6":
-		st = StreamTypeTCP
+		st = streamTCP
 	case "udp", "udp4", "udp6":
-		st = StreamTypeUDP
+		st = streamUDP
 	default:
 		return nil, fmt.Errorf("wisp: unsupported network %q", network)
 	}
@@ -119,13 +121,6 @@ func (c *Client) Dial(ctx context.Context, network, address string) (net.Conn, e
 	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil {
-		return nil, err
-	}
-	return c.DialStream(ctx, st, host, uint16(port))
-}
-
-func (c *Client) DialStream(ctx context.Context, streamType StreamType, host string, port uint16) (*Stream, error) {
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -147,11 +142,11 @@ func (c *Client) DialStream(ctx context.Context, streamType StreamType, host str
 			}
 		}
 	}
-	s := newStream(c, id, streamType, host, port, c.initialBufferSize)
+	s := newStream(c, id, st, host, uint16(port), c.initialBufferSize)
 	c.streams[id] = s
 	c.mu.Unlock()
 
-	if err := c.writePacket(encodeConnectPacket(id, streamType, port, host)); err != nil {
+	if err := c.writeConnect(id, st, uint16(port), host); err != nil {
 		c.removeStream(id, s)
 		s.abort(err)
 		return nil, err
@@ -159,7 +154,7 @@ func (c *Client) DialStream(ctx context.Context, streamType StreamType, host str
 	return s, nil
 }
 
-func (c *Client) removeStream(id uint32, target *Stream) {
+func (c *Client) removeStream(id uint32, target *stream) {
 	c.mu.Lock()
 	if c.streams[id] == target {
 		delete(c.streams, id)
@@ -167,19 +162,71 @@ func (c *Client) removeStream(id uint32, target *Stream) {
 	c.mu.Unlock()
 }
 
-func (c *Client) writePacket(pkt []byte) error {
+func (c *Client) writeConnect(streamID uint32, st streamType, port uint16, host string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	if c.wsCtx.Err() != nil {
-		c.mu.RLock()
-		err := c.closeErr
-		c.mu.RUnlock()
-		if err != nil {
-			return err
-		}
-		return net.ErrClosed
+	if err := c.checkWriteClosedLocked(); err != nil {
+		return err
 	}
+	pkt := c.reserveWriteBuf(headerSize + 3 + len(host))
+	pkt[0] = byte(packetConnect)
+	binary.LittleEndian.PutUint32(pkt[1:5], streamID)
+	pkt[5] = byte(st)
+	binary.LittleEndian.PutUint16(pkt[6:8], port)
+	copy(pkt[8:], host)
+	return c.sendLocked(pkt)
+}
+
+func (c *Client) writeData(streamID uint32, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if err := c.checkWriteClosedLocked(); err != nil {
+		return err
+	}
+	pkt := c.reserveWriteBuf(headerSize + len(payload))
+	pkt[0] = byte(packetData)
+	binary.LittleEndian.PutUint32(pkt[1:5], streamID)
+	copy(pkt[headerSize:], payload)
+	return c.sendLocked(pkt)
+}
+
+func (c *Client) writeClose(streamID uint32, reason CloseReason) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if err := c.checkWriteClosedLocked(); err != nil {
+		return err
+	}
+	var pkt [headerSize + 1]byte
+	pkt[0] = byte(packetClose)
+	binary.LittleEndian.PutUint32(pkt[1:5], streamID)
+	pkt[5] = byte(reason)
+	return c.sendLocked(pkt[:])
+}
+
+func (c *Client) reserveWriteBuf(n int) []byte {
+	if cap(c.writeBuf) < n {
+		c.writeBuf = make([]byte, n)
+	}
+	return c.writeBuf[:n]
+}
+
+func (c *Client) checkWriteClosedLocked() error {
+	if c.wsCtx.Err() == nil {
+		return nil
+	}
+	c.mu.RLock()
+	err := c.closeErr
+	c.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	return net.ErrClosed
+}
+
+func (c *Client) sendLocked(pkt []byte) error {
 	if err := c.ws.Write(c.wsCtx, websocket.MessageBinary, pkt); err != nil {
 		c.shutdown(err)
 		return err
@@ -206,14 +253,14 @@ func (c *Client) readLoop() {
 		}
 
 		switch pktType {
-		case PacketTypeData:
+		case packetData:
 			c.mu.RLock()
 			s := c.streams[streamID]
 			c.mu.RUnlock()
 			if s != nil {
 				s.enqueueData(payload)
 			}
-		case PacketTypeContinue:
+		case packetContinue:
 			if len(payload) != 4 {
 				c.shutdown(fmt.Errorf("wisp: invalid CONTINUE length %d", len(payload)))
 				return
@@ -227,7 +274,7 @@ func (c *Client) readLoop() {
 			if s != nil {
 				s.handleContinue(binary.LittleEndian.Uint32(payload))
 			}
-		case PacketTypeClose:
+		case packetClose:
 			if len(payload) < 1 {
 				c.shutdown(errors.New("wisp: empty CLOSE payload"))
 				return
@@ -248,6 +295,7 @@ func (c *Client) readLoop() {
 	}
 }
 
+// Close closes the underlying WebSocket connection and all active streams.
 func (c *Client) Close() error {
 	c.shutdown(nil)
 	return nil

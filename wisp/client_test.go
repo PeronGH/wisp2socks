@@ -1,4 +1,4 @@
-package wisp_test
+package wisp
 
 import (
 	"bytes"
@@ -13,13 +13,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
-	"github.com/PeronGH/wisp2socks/wisp"
 )
 
 func makeContinue(streamID, buf uint32) []byte {
 	b := make([]byte, 9)
-	b[0] = byte(wisp.PacketTypeContinue)
+	b[0] = byte(packetContinue)
 	binary.LittleEndian.PutUint32(b[1:5], streamID)
 	binary.LittleEndian.PutUint32(b[5:9], buf)
 	return b
@@ -27,15 +25,15 @@ func makeContinue(streamID, buf uint32) []byte {
 
 func makeData(streamID uint32, data []byte) []byte {
 	b := make([]byte, 5+len(data))
-	b[0] = byte(wisp.PacketTypeData)
+	b[0] = byte(packetData)
 	binary.LittleEndian.PutUint32(b[1:5], streamID)
 	copy(b[5:], data)
 	return b
 }
 
-func makeClose(streamID uint32, reason wisp.CloseReason) []byte {
+func makeClose(streamID uint32, reason CloseReason) []byte {
 	b := make([]byte, 6)
-	b[0] = byte(wisp.PacketTypeClose)
+	b[0] = byte(packetClose)
 	binary.LittleEndian.PutUint32(b[1:5], streamID)
 	b[5] = byte(reason)
 	return b
@@ -71,14 +69,14 @@ func TestTCPFlowControlAndCloseDrain(t *testing.T) {
 			if err != nil {
 				return
 			}
-			typ, id, payload := wisp.PacketType(raw[0]), binary.LittleEndian.Uint32(raw[1:5]), raw[5:]
+			typ, id, payload := packetType(raw[0]), binary.LittleEndian.Uint32(raw[1:5]), raw[5:]
 			switch typ {
-			case wisp.PacketTypeConnect:
+			case packetConnect:
 				streamID = id
-				if payload[0] != byte(wisp.StreamTypeTCP) || binary.LittleEndian.Uint16(payload[1:3]) != 80 || string(payload[3:]) != "example.com" {
+				if payload[0] != byte(streamTCP) || binary.LittleEndian.Uint16(payload[1:3]) != 80 || string(payload[3:]) != "example.com" {
 					t.Errorf("bad CONNECT payload: %x", payload)
 				}
-			case wisp.PacketTypeData:
+			case packetData:
 				dataCount++
 				if dataCount == 2 {
 					go func(sid uint32) {
@@ -88,7 +86,7 @@ func TestTCPFlowControlAndCloseDrain(t *testing.T) {
 				}
 				if dataCount == 3 {
 					_ = ws.Write(ctx, websocket.MessageBinary, makeData(streamID, []byte("hello-world")))
-					_ = ws.Write(ctx, websocket.MessageBinary, makeClose(streamID, wisp.CloseReasonVoluntary))
+					_ = ws.Write(ctx, websocket.MessageBinary, makeClose(streamID, CloseReasonVoluntary))
 				}
 			}
 		}
@@ -97,11 +95,13 @@ func TestTCPFlowControlAndCloseDrain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	client, err := wisp.Dial(ctx, url, &wisp.DialOptions{MaxPacketSize: 4})
+	client, err := Dial(ctx, url, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	client.maxPacketSize = 4
+
 	if gotSubproto != "" {
 		t.Fatalf("Sec-WebSocket-Protocol must be empty for v1, got %q", gotSubproto)
 	}
@@ -155,10 +155,10 @@ func TestUDPAndCloseError(t *testing.T) {
 			if err != nil {
 				return
 			}
-			typ, id, payload := wisp.PacketType(raw[0]), binary.LittleEndian.Uint32(raw[1:5]), raw[5:]
-			if typ == wisp.PacketTypeConnect && string(payload[3:]) == "refused.local" {
-				_ = ws.Write(ctx, websocket.MessageBinary, makeClose(id, wisp.CloseReasonRefused))
-			} else if typ == wisp.PacketTypeData {
+			typ, id, payload := packetType(raw[0]), binary.LittleEndian.Uint32(raw[1:5]), raw[5:]
+			if typ == packetConnect && string(payload[3:]) == "refused.local" {
+				_ = ws.Write(ctx, websocket.MessageBinary, makeClose(id, CloseReasonRefused))
+			} else if typ == packetData {
 				_ = ws.Write(ctx, websocket.MessageBinary, makeData(id, payload))
 			}
 		}
@@ -167,14 +167,14 @@ func TestUDPAndCloseError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	client, err := wisp.Dial(ctx, url, nil)
+	client, err := Dial(ctx, url, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
 
 	// UDP preserves datagram boundaries and ignores TCP buffer limit.
-	udp, err := client.DialStream(ctx, wisp.StreamTypeUDP, "1.1.1.1", 53)
+	udp, err := client.Dial(ctx, "udp", "1.1.1.1:53")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,15 +192,15 @@ func TestUDPAndCloseError(t *testing.T) {
 		}
 	}
 
-	// Non-voluntary CLOSE propagates as *wisp.CloseError.
-	refused, err := client.DialStream(ctx, wisp.StreamTypeTCP, "refused.local", 80)
+	// Non-voluntary CLOSE propagates as *CloseError.
+	refused, err := client.Dial(ctx, "tcp", "refused.local:80")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer refused.Close()
 	_, err = refused.Read(buf)
-	var ce *wisp.CloseError
-	if !errors.As(err, &ce) || ce.Reason != wisp.CloseReasonRefused {
+	var ce *CloseError
+	if !errors.As(err, &ce) || ce.Reason != CloseReasonRefused {
 		t.Fatalf("got %v, want CloseReasonRefused", err)
 	}
 }
