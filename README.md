@@ -9,19 +9,13 @@ A Go implementation of the [Wisp v1](https://github.com/MercuryWorkshop/wisp-pro
 Run a local HTTP + SOCKS4 + SOCKS5 (TCP and UDP) proxy on a single address:
 
 ```sh
-go run ./cmd/wisp2socks -listen 127.0.0.1:1080 -wisp wss://example.com/wisp/
+go run ./cmd/wisp2socks -l 127.0.0.1:1080 -w wss://example.com/wisp/
 ```
 
-Custom WebSocket upgrade headers can be passed with `-H` (repeatable):
+Custom WebSocket upgrade headers can be passed with `-H` (repeatable), and the Wisp URL can also be passed positionally:
 
 ```sh
-wisp2socks -listen 127.0.0.1:1080 -H "Origin: https://example.com" -wisp wss://example.com/wisp/
-```
-
-Positional arguments are also supported:
-
-```sh
-wisp2socks 127.0.0.1:1080 wss://example.com/wisp/
+wisp2socks -l 127.0.0.1:1080 -H "Origin: https://example.com" wss://example.com/wisp/
 ```
 
 Use it with `curl` as either an HTTP or SOCKS5 proxy:
