@@ -10,7 +10,7 @@ A Go [Wisp v1](https://github.com/MercuryWorkshop/wisp-protocol/blob/v1/protocol
 go run ./cmd/wisp2socks -l 1080 wss://example.com/wisp/
 ```
 
-Pass custom WebSocket upgrade headers with `-H` (repeatable):
+Omit `-l` to bind to an ephemeral port on `127.0.0.1`. Pass custom WebSocket upgrade headers with `-H` (repeatable):
 
 ```sh
 wisp2socks -l 127.0.0.1:1080 -H "Origin: https://example.com" wss://example.com/wisp/

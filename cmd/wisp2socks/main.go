@@ -31,7 +31,7 @@ func (h headerFlags) Set(val string) error {
 }
 
 func main() {
-	listenAddr := flag.String("l", "127.0.0.1:1080", "listen address (host:port or port)")
+	listenAddr := flag.String("l", "127.0.0.1:0", "listen address (host:port or port)")
 	headers := make(headerFlags)
 	flag.Var(headers, "H", "HTTP header for WebSocket upgrade, repeatable")
 
